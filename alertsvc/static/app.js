@@ -279,7 +279,17 @@ $("seq-form").addEventListener("submit", async (ev) => {
       body: JSON.stringify({ values }),
     });
     const issued = res.results.filter((r) => r.event);
-    toast(`已上报 ${res.ingested} 条${issued.length ? `，新增 ${issued.length} 条告警/恢复记录` : ""}`);
+    const firstId = res.results[0].sample.id;
+    const lastId = res.results[res.results.length - 1].sample.id;
+    let detail = `已上报 ${res.ingested} 条（样本号 ${firstId}–${lastId}）`;
+    if (issued.length) {
+      const lines = issued.map((r) => {
+        const label = r.event.kind === "alert" ? "告警" : "恢复";
+        return `${label}@样本${r.event.sample_id}`;
+      });
+      detail += `，${issued.length} 条记录：${lines.join("、")}`;
+    }
+    toast(detail);
     await refreshAll();
   } catch (err) {
     toast(err.message, true);

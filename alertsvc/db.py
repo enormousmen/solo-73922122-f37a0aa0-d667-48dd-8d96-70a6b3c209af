@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import replace
 from typing import Any, Iterable
 
 from . import engine
@@ -249,74 +248,59 @@ def rule_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------
 # Ingest
+#
+# A whole batch is one write transaction.  The active rule and any pending
+# trial rule are snapshotted when the write lock is taken, so a rule
+# activation racing with a batch either fully happens before it (the batch
+# then runs entirely against the new rule) or entirely after it (the batch
+# runs entirely against the old rule); a batch is never split across rules.
+#
+# Statement budget for a 1000-sample batch (samples table writes, including
+# retention pruning): samples are inserted in chunks of 100 => 10 INSERT
+# statements + 1 retention DELETE = 11 statements maximum, independent of
+# how many alerts/recoveries the batch produces.  Other tables are written
+# with batched multi-row INSERTs as well; nothing is written per sample.
 # ---------------------------------------------------------------------------
 
+SAMPLE_INSERT_CHUNK = 100
+GENERIC_INSERT_CHUNK = 100
 
-def _insert_event(
+
+def _bulk_insert(
     conn: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    rows: list[tuple],
     *,
-    kind: str,
-    rule: sqlite3.Row,
-    episode_id: int | None,
-    sample_id: int | None,
-    ts: float,
-    duration_ms: float | None,
-    consecutive: int,
-    cause: str,
-    details: dict | None = None,
-) -> int:
-    cur = conn.execute(
-        "INSERT INTO alert_events"
-        " (kind, rule_id, rule_version, episode_id, sample_id, ts, duration_ms,"
-        "  threshold_ms, consecutive, cause, details)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            kind,
-            rule["id"],
-            rule["version"],
-            episode_id,
-            sample_id,
-            ts,
-            duration_ms,
-            rule["threshold_ms"],
-            consecutive,
-            cause,
-            json.dumps(details, ensure_ascii=False) if details else None,
-        ),
-    )
-    return int(cur.lastrowid)
+    chunk_size: int = GENERIC_INSERT_CHUNK,
+) -> list[int]:
+    """Insert many rows with multi-row INSERT statements.
 
-
-def _open_episode_row(
-    conn: sqlite3.Connection,
-    rule: sqlite3.Row,
-    ts: float,
-    sample_id: int | None,
-    duration_ms: float | None,
-) -> int:
-    cur = conn.execute(
-        "INSERT INTO alert_episodes"
-        " (rule_id, started_ts, started_sample_id, started_duration_ms)"
-        " VALUES (?, ?, ?, ?)",
-        (rule["id"], ts, sample_id, duration_ms),
-    )
-    return int(cur.lastrowid)
-
-
-def _close_episode_row(
-    conn: sqlite3.Connection,
-    episode_id: int,
-    ts: float,
-    sample_id: int | None,
-    duration_ms: float | None,
-    cause: str,
-) -> None:
-    conn.execute(
-        "UPDATE alert_episodes"
-        " SET ended_ts = ?, ended_sample_id = ?, ended_duration_ms = ?, end_cause = ?"
-        " WHERE id = ? AND ended_ts IS NULL",
-        (ts, sample_id, duration_ms, cause, episode_id),
-    )
+    Returns the generated integer primary keys in insertion order.  Table and
+    column names are internal constants (never user input), so the f-string is
+    safe; all values go through bound parameters.
+    """
+    if not rows:
+        return []
+    placeholders = ",".join("?" for _ in columns)
+    sql = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({placeholders})"
+    ids: list[int] = []
+    for start in range(0, len(rows), chunk_size):
+        block = rows[start : start + chunk_size]
+        if len(block) == 1:
+            cur = conn.execute(sql, block[0])
+            ids.append(int(cur.lastrowid))
+        else:
+            stmt = f"INSERT INTO {table} ({','.join(columns)}) VALUES " + ",".join(
+                f"({placeholders})" for _ in block
+            )
+            params: list[Any] = []
+            for row in block:
+                params.extend(row)
+            cur = conn.execute(stmt, params)
+            first_id = int(cur.lastrowid) - len(block) + 1
+            ids.extend(range(first_id, first_id + len(block)))
+    return ids
 
 
 def ingest_samples(
@@ -327,50 +311,220 @@ def ingest_samples(
     source: str = "probe",
     retention: int = RETENTION_SAMPLES,
 ) -> list[dict[str, Any]]:
-    """Ingest a batch in one transaction, in order, exactly as if reported
-    one at a time.  Pruning happens once for the whole batch.
+    """Ingest a batch in one transaction, in request order, exactly as if the
+    readings were reported one at a time.
+
+    * Every reading gets its own sample id even when values are identical.
+    * The live rule is evaluated in Python against the rule snapshot taken at
+      lock acquisition; a pending trial rule is shadowed the same way.
+    * Samples, episodes, issued events, withheld trial events and both engine
+      states are written with batched statements and committed together.  Any
+      failure rolls back the entire batch, including retention pruning.
     """
     now = time.time() if now is None else now
     values = [float(v) for v in durations]
     if not values:
         return []
 
+    episode_ids: list[int] = []
+
+    def resolve_ref(ref: tuple[str, int] | int | None) -> int | None:
+        if ref is None:
+            return None
+        if isinstance(ref, tuple) and ref[0] == "new":
+            return episode_ids[ref[1]]
+        return int(ref)
+
     transaction(conn)
     try:
+        # Snapshot both rules at the start of the write transaction.  Because
+        # every writer goes through BEGIN IMMEDIATE, an activation either
+        # committed before this point or waits until this batch commits.
         rule = active_rule(conn)
         if rule is None:  # defensive: never expected after init
             raise RuntimeError("no active rule")
         state_row = runtime_state(conn)
+        rule_dict = rule_to_dict(rule)
+        trial_ctx = _load_trial_context(conn)
+
+        # Phase 1: persist the samples themselves in bulk, then derive the
+        # contiguous id block so every reading keeps its own id, including
+        # equal-valued readings.
+        sample_ids = _bulk_insert(
+            conn,
+            "samples",
+            ("duration_ms", "received_at", "source"),
+            [(v, now, source) for v in values],
+            chunk_size=SAMPLE_INSERT_CHUNK,
+        )
+
+        # Phase 2: run the pure engine over the batch in order, collecting the
+        # rows that need to be written.  No per-sample SQL happens here.
         state = engine.EngineState(
             consecutive=state_row["consecutive"],
             in_alert=bool(state_row["in_alert"]),
             open_episode_id=state_row["open_episode_id"],
         )
-        rule_dict = rule_to_dict(rule)
-        trial_ctx = _load_trial_context(conn)
-        results = []
-        last_sample_id = state_row["last_sample_id"]
-        for duration_ms in values:
-            result = _ingest_one(
-                conn, rule, rule_dict, state, duration_ms, now, source,
-                trial_ctx=trial_ctx,
+        open_episode_id = state_row["open_episode_id"]
+
+        episode_rows: list[tuple] = []
+        # Each alert needs the id of its newly opened episode; episodes are
+        # inserted in the same order alerts occur, so the index into
+        # episode_rows is a stable placeholder until ids are allocated.
+        event_entries: list[dict[str, Any]] = []
+        episode_closes: list[dict[str, Any]] = []
+        steps: list[dict[str, Any]] = []
+
+        for sample_id, duration_ms in zip(sample_ids, values):
+            outcome = engine.advance(
+                state, float(duration_ms), float(rule["threshold_ms"]),
+                int(rule["consecutive"]),
             )
-            state = result.pop("_new_state")
-            last_sample_id = result["sample"]["id"]
-            results.append(result)
-        _flush_trial_context(conn, trial_ctx, now)
-        final_state = state
+            state = outcome.state
+            episode_ref: tuple[str, int] | int | None = open_episode_id
+            event_kind: str | None = None
+
+            if outcome.event == "alert":
+                episode_index = len(episode_rows)
+                episode_rows.append((rule["id"], now, sample_id, float(duration_ms)))
+                open_episode_id = ("new", episode_index)
+                episode_ref = open_episode_id
+                event_kind = "alert"
+                event_entries.append(
+                    {
+                        "kind": "alert",
+                        "episode_ref": episode_ref,
+                        "sample_id": sample_id,
+                        "duration_ms": float(duration_ms),
+                        "consecutive": state.consecutive,
+                    }
+                )
+            elif outcome.event == "recovery":
+                ref = open_episode_id
+                if ref is not None:
+                    episode_closes.append(
+                        {
+                            "ref": ref,
+                            "sample_id": sample_id,
+                            "duration_ms": float(duration_ms),
+                        }
+                    )
+                open_episode_id = None
+                episode_ref = None
+                event_kind = "recovery"
+                event_entries.append(
+                    {
+                        "kind": "recovery",
+                        "episode_ref": ref,
+                        "sample_id": sample_id,
+                        "duration_ms": float(duration_ms),
+                        "consecutive": 0,
+                    }
+                )
+
+            trial_summary = (
+                _shadow_trial_step(
+                    float(duration_ms), now, sample_id, ctx=trial_ctx
+                )
+                if trial_ctx is not None
+                else None
+            )
+
+            steps.append(
+                {
+                    "sample_id": sample_id,
+                    "duration_ms": float(duration_ms),
+                    "breached": outcome.breached,
+                    "event_kind": event_kind,
+                    "episode_ref": episode_ref,
+                    "consecutive": state.consecutive,
+                    "in_alert": state.in_alert,
+                    "trial": trial_summary,
+                }
+            )
+
+        # Phase 3: allocate episode ids and resolve every placeholder.
+        episode_ids.extend(
+            _bulk_insert(
+                conn,
+                "alert_episodes",
+                ("rule_id", "started_ts", "started_sample_id", "started_duration_ms"),
+                episode_rows,
+            )
+        )
+
+        if episode_closes:
+            # Close every episode ended by this batch with one UPDATE per
+            # column (4 statements max, regardless of batch size).
+            close_refs = [resolve_ref(item["ref"]) for item in episode_closes]
+            where_sql = ",".join("?" for _ in episode_closes)
+            when_sql = " ".join("WHEN ? THEN ?" for _ in episode_closes)
+            for column, value_key in (
+                ("ended_sample_id", "sample_id"),
+                ("ended_duration_ms", "duration_ms"),
+            ):
+                params: list[Any] = []
+                for item, ref in zip(episode_closes, close_refs):
+                    params.extend([ref, item[value_key]])
+                params.extend(close_refs)
+                conn.execute(
+                    f"UPDATE alert_episodes SET {column} ="
+                    f" CASE id {when_sql} ELSE {column} END"
+                    f" WHERE id IN ({where_sql})",
+                    params,
+                )
+            conn.execute(
+                "UPDATE alert_episodes SET end_cause = 'below_threshold', ended_ts = ?"
+                f" WHERE id IN ({where_sql})",
+                [now, *close_refs],
+            )
+
+        # Events are already in sample order, so alert_events ids follow the
+        # readings that triggered them even when alerts and recoveries
+        # interleave inside one batch.
+        event_rows = [
+            (
+                entry["kind"],
+                rule["id"],
+                rule["version"],
+                resolve_ref(entry["episode_ref"]),
+                entry["sample_id"],
+                now,
+                entry["duration_ms"],
+                float(rule["threshold_ms"]),
+                entry["consecutive"],
+                "live",
+                None,
+            )
+            for entry in event_entries
+        ]
+        _bulk_insert(
+            conn,
+            "alert_events",
+            (
+                "kind", "rule_id", "rule_version", "episode_id", "sample_id", "ts",
+                "duration_ms", "threshold_ms", "consecutive", "cause", "details",
+            ),
+            event_rows,
+        )
+
+        if trial_ctx is not None and trial_ctx["dirty"]:
+            _flush_trial_shadow_events(conn, trial_ctx)
+            _flush_trial_context(conn, trial_ctx, now)
+
+        final_open_episode_id = resolve_ref(open_episode_id)
         conn.execute(
             "UPDATE runtime_state SET consecutive = ?, in_alert = ?, open_episode_id = ?,"
             " last_sample_id = ?, updated_at = ? WHERE id = 1",
             (
-                final_state.consecutive,
-                1 if final_state.in_alert else 0,
-                final_state.open_episode_id,
-                last_sample_id,
+                state.consecutive,
+                1 if state.in_alert else 0,
+                final_open_episode_id,
+                sample_ids[-1],
                 now,
             ),
         )
+
         if retention > 0:
             conn.execute(
                 "DELETE FROM samples WHERE id <= (SELECT MAX(id) FROM samples) - ?",
@@ -381,6 +535,36 @@ def ingest_samples(
         conn.execute("ROLLBACK")
         raise
 
+    # Phase 4: assemble the per-reading response outside the transaction.
+    results: list[dict[str, Any]] = []
+    for step in steps:
+        event_payload = None
+        if step["event_kind"] is not None:
+            event_payload = {
+                "kind": step["event_kind"],
+                "episode_id": resolve_ref(step["episode_ref"]),
+                "sample_id": step["sample_id"],
+                "rule_version": rule["version"],
+            }
+        results.append(
+            {
+                "sample": {
+                    "id": step["sample_id"],
+                    "duration_ms": step["duration_ms"],
+                    "received_at": now,
+                    "source": source,
+                },
+                "breached": step["breached"],
+                "event": event_payload,
+                "state": {
+                    "consecutive": step["consecutive"],
+                    "in_alert": step["in_alert"],
+                    "open_episode_id": resolve_ref(step["episode_ref"]),
+                },
+                "rule": rule_dict,
+                "trial": step["trial"],
+            }
+        )
     return results
 
 
@@ -402,8 +586,78 @@ def _load_trial_context(conn: sqlite3.Connection) -> dict[str, Any] | None:
         "recoveries": trial["shadow_recovery_count"],
         "max_consecutive": trial["shadow_max_consecutive"],
         "last_sample_id": st["last_sample_id"],
+        "events": [],
         "dirty": False,
     }
+
+
+def _shadow_trial_step(
+    duration_ms: float,
+    now: float,
+    sample_id: int,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    """Advance the pending trial silently for one reading (pure computation).
+
+    Shadow events are buffered in the context and flushed in bulk with the
+    rest of the batch; nothing is ever written to ``alert_events``.
+    """
+    trial = ctx["rule"]
+    state = engine.EngineState(
+        consecutive=ctx["consecutive"], in_alert=ctx["in_alert"]
+    )
+    outcome = engine.advance(
+        state, duration_ms, float(trial["threshold_ms"]), int(trial["consecutive"])
+    )
+
+    ctx["consecutive"] = outcome.state.consecutive
+    ctx["in_alert"] = outcome.state.in_alert
+    ctx["samples"] += 1
+    ctx["dirty"] = True
+    if outcome.event == "alert":
+        ctx["alerts"] += 1
+    elif outcome.event == "recovery":
+        ctx["recoveries"] += 1
+    if outcome.state.consecutive > ctx["max_consecutive"]:
+        ctx["max_consecutive"] = outcome.state.consecutive
+    ctx["last_sample_id"] = sample_id
+
+    if outcome.event:
+        ctx["events"].append(
+            (
+                trial["id"],
+                outcome.event,
+                sample_id,
+                now,
+                duration_ms,
+                float(trial["threshold_ms"]),
+                outcome.state.consecutive,
+                "shadow",
+            )
+        )
+
+    return {
+        "rule_id": trial["id"],
+        "consecutive": outcome.state.consecutive,
+        "in_alert": outcome.state.in_alert,
+        "shadow_alert_count": ctx["alerts"],
+        "shadow_recovery_count": ctx["recoveries"],
+    }
+
+
+def _flush_trial_shadow_events(conn: sqlite3.Connection, ctx: dict[str, Any]) -> None:
+    if not ctx["events"]:
+        return
+    _bulk_insert(
+        conn,
+        "trial_events",
+        (
+            "rule_id", "kind", "sample_id", "ts", "duration_ms",
+            "threshold_ms", "consecutive", "origin",
+        ),
+        ctx["events"],
+    )
+    ctx["events"] = []
 
 
 def _flush_trial_context(
@@ -434,172 +688,6 @@ def _flush_trial_context(
             trial["id"],
         ),
     )
-
-
-def _ingest_one(
-    conn: sqlite3.Connection,
-    rule: sqlite3.Row,
-    rule_dict: dict[str, Any],
-    state: engine.EngineState,
-    duration_ms: float,
-    now: float,
-    source: str,
-    trial_ctx: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Advance the live rule by one sample.  Caller owns the transaction and
-    threads the returned ``new_state`` into the next call.
-    """
-    cur = conn.execute(
-        "INSERT INTO samples (duration_ms, received_at, source) VALUES (?, ?, ?)",
-        (float(duration_ms), now, source),
-    )
-    sample_id = int(cur.lastrowid)
-
-    outcome = engine.advance(
-        state, float(duration_ms), float(rule["threshold_ms"]), int(rule["consecutive"])
-    )
-
-    event_payload = None
-    new_episode_id = outcome.state.open_episode_id
-
-    if outcome.event == "alert":
-        episode_id = _open_episode_row(
-            conn, rule, now, sample_id, float(duration_ms)
-        )
-        new_episode_id = episode_id
-        _insert_event(
-            conn,
-            kind="alert",
-            rule=rule,
-            episode_id=episode_id,
-            sample_id=sample_id,
-            ts=now,
-            duration_ms=float(duration_ms),
-            consecutive=outcome.state.consecutive,
-            cause="live",
-        )
-        event_payload = {
-            "kind": "alert",
-            "episode_id": episode_id,
-            "sample_id": sample_id,
-            "rule_version": rule["version"],
-        }
-    elif outcome.event == "recovery":
-        episode_id = state.open_episode_id
-        if episode_id is not None:
-            _close_episode_row(
-                conn,
-                episode_id,
-                now,
-                sample_id,
-                float(duration_ms),
-                "below_threshold",
-            )
-        _insert_event(
-            conn,
-            kind="recovery",
-            rule=rule,
-            episode_id=episode_id,
-            sample_id=sample_id,
-            ts=now,
-            duration_ms=float(duration_ms),
-            consecutive=0,
-            cause="live",
-        )
-        new_episode_id = None
-        event_payload = {
-            "kind": "recovery",
-            "episode_id": episode_id,
-            "sample_id": sample_id,
-            "rule_version": rule["version"],
-        }
-
-    trial_summary = (
-        _shadow_trial(conn, float(duration_ms), now, sample_id, ctx=trial_ctx)
-        if trial_ctx is not None
-        else None
-    )
-
-    return {
-        "sample": {
-            "id": sample_id,
-            "duration_ms": float(duration_ms),
-            "received_at": now,
-            "source": source,
-        },
-        "breached": outcome.breached,
-        "event": event_payload,
-        "state": {
-            "consecutive": outcome.state.consecutive,
-            "in_alert": outcome.state.in_alert,
-            "open_episode_id": new_episode_id,
-        },
-        "rule": rule_dict,
-        "trial": trial_summary,
-        "_new_state": replace(outcome.state, open_episode_id=new_episode_id),
-    }
-
-
-def _shadow_trial(
-    conn: sqlite3.Connection,
-    duration_ms: float,
-    now: float,
-    sample_id: int,
-    ctx: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Advance the pending trial silently.  Never emits issued events."""
-    owned = ctx is None
-    if owned:
-        ctx = _load_trial_context(conn)
-    if ctx is None:
-        return None
-    trial = ctx["rule"]
-
-    state = engine.EngineState(
-        consecutive=ctx["consecutive"], in_alert=ctx["in_alert"]
-    )
-    outcome = engine.advance(
-        state, duration_ms, float(trial["threshold_ms"]), int(trial["consecutive"])
-    )
-
-    ctx["consecutive"] = outcome.state.consecutive
-    ctx["in_alert"] = outcome.state.in_alert
-    ctx["samples"] += 1
-    ctx["dirty"] = True
-    if outcome.event == "alert":
-        ctx["alerts"] += 1
-    elif outcome.event == "recovery":
-        ctx["recoveries"] += 1
-    if outcome.state.consecutive > ctx["max_consecutive"]:
-        ctx["max_consecutive"] = outcome.state.consecutive
-    ctx["last_sample_id"] = sample_id
-
-    if outcome.event:
-        conn.execute(
-            "INSERT INTO trial_events"
-            " (rule_id, kind, sample_id, ts, duration_ms, threshold_ms, consecutive, origin)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'shadow')",
-            (
-                trial["id"],
-                outcome.event,
-                sample_id,
-                now,
-                duration_ms,
-                float(trial["threshold_ms"]),
-                outcome.state.consecutive,
-            ),
-        )
-
-    if owned:
-        _flush_trial_context(conn, ctx, now)
-
-    return {
-        "rule_id": trial["id"],
-        "consecutive": outcome.state.consecutive,
-        "in_alert": outcome.state.in_alert,
-        "shadow_alert_count": ctx["alerts"],
-        "shadow_recovery_count": ctx["recoveries"],
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +879,79 @@ def _catch_up_trial(
         (len(rows), added_alerts, added_recoveries, max_consecutive, trial["id"]),
     )
     return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Single-row writers used by the activation transition (at most one event per
+# activation, so batching is unnecessary here).
+# ---------------------------------------------------------------------------
+
+
+def _insert_event(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    rule: sqlite3.Row,
+    episode_id: int | None,
+    sample_id: int | None,
+    ts: float,
+    duration_ms: float | None,
+    consecutive: int,
+    cause: str,
+    details: dict | None = None,
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO alert_events"
+        " (kind, rule_id, rule_version, episode_id, sample_id, ts, duration_ms,"
+        "  threshold_ms, consecutive, cause, details)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            kind,
+            rule["id"],
+            rule["version"],
+            episode_id,
+            sample_id,
+            ts,
+            duration_ms,
+            rule["threshold_ms"],
+            consecutive,
+            cause,
+            json.dumps(details, ensure_ascii=False) if details else None,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def _open_episode_row(
+    conn: sqlite3.Connection,
+    rule: sqlite3.Row,
+    ts: float,
+    sample_id: int | None,
+    duration_ms: float | None,
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO alert_episodes"
+        " (rule_id, started_ts, started_sample_id, started_duration_ms)"
+        " VALUES (?, ?, ?, ?)",
+        (rule["id"], ts, sample_id, duration_ms),
+    )
+    return int(cur.lastrowid)
+
+
+def _close_episode_row(
+    conn: sqlite3.Connection,
+    episode_id: int,
+    ts: float,
+    sample_id: int | None,
+    duration_ms: float | None,
+    cause: str,
+) -> None:
+    conn.execute(
+        "UPDATE alert_episodes"
+        " SET ended_ts = ?, ended_sample_id = ?, ended_duration_ms = ?, end_cause = ?"
+        " WHERE id = ? AND ended_ts IS NULL",
+        (ts, sample_id, duration_ms, cause, episode_id),
+    )
 
 
 class TrialConflict(RuntimeError):
